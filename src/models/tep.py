@@ -58,6 +58,7 @@ class TEP:
     green_ratio: float
     max_floors: int = 0
     max_height_m: float = 0.0
+    territory_balance: Any = None
 
     def to_dict(self) -> dict[str, Any]:
         """Преобразовать ТЭП в словарь.
@@ -65,7 +66,7 @@ class TEP:
         Returns:
             Словарь со всеми показателями.
         """
-        return {
+        res = {
             "Площадь участка, м²": round(self.site_area, 1),
             "Площадь застройки, м²": round(self.building_area, 1),
             "Общая площадь (GFA), м²": round(self.total_gfa, 1),
@@ -86,6 +87,15 @@ class TEP:
             "Площадь озеленения, м²": round(self.green_area, 1),
             "Доля озеленения": round(self.green_ratio, 3),
         }
+        if self.territory_balance is not None:
+            tb = self.territory_balance
+            res["Проезды и тротуары, м²"] = round(tb.driveways_area, 1)
+            res["Дворовые площадки, м²"] = round(tb.playgrounds.total, 1)
+            res["Озеленение на грунте, м²"] = round(tb.green_area, 1)
+            res["Доля озеленения на грунте"] = round(tb.green_ratio, 3)
+            if getattr(tb, "green_roof_area", 0) > 0:
+                res["Озелененная кровля стилобата, м²"] = round(tb.green_roof_area, 1)
+        return res
 
     def to_table_str(self) -> str:
         """Сформировать текстовую таблицу ТЭП на русском языке.
@@ -226,9 +236,34 @@ class TEP:
         parking_ratio = config.get("parking_ratio", 0.5)
         parking_spaces = math.ceil(apartments_total * parking_ratio)
 
-        # Озеленение
-        green_area = max(0.0, site_area - building_area)
-        green_ratio = green_area / site_area if site_area > 0 else 0.0
+        # Реалистичный градостроительный расчет баланса территории (СП 42.13330, СП 4.13130, СП 113.13330)
+        tb_result = None
+        try:
+            from src.core.regional_norms import get_regional_norm
+            from src.core.territory_balance import calculate_territory_balance
+
+            reg_id = config.get("regional_norm_id", "russia_sp42")
+            reg_norm = get_regional_norm(reg_id)
+            if reg_norm:
+                tb_result = calculate_territory_balance(
+                    site_area=site_area,
+                    building_footprint_area=building_area,
+                    population=population,
+                    residential_area=residential_area,
+                    apartments_total=apartments_total,
+                    regional_norm=reg_norm,
+                    buildings=buildings,
+                    only_ground_parking=bool(config.get("only_ground_parking", False)),
+                    car_free_courtyard=bool(config.get("car_free_courtyard", True)),
+                )
+                green_area = tb_result.effective_green_area
+                green_ratio = tb_result.effective_green_ratio
+            else:
+                green_area = max(0.0, site_area - building_area)
+                green_ratio = green_area / site_area if site_area > 0 else 0.0
+        except Exception:
+            green_area = max(0.0, site_area - building_area)
+            green_ratio = green_area / site_area if site_area > 0 else 0.0
 
         # Предельная этажность и высота среди всех секций
         max_floors = max((s.floors for b in buildings for s in b.sections), default=0)
@@ -256,6 +291,7 @@ class TEP:
             green_ratio=green_ratio,
             max_floors=max_floors,
             max_height_m=max_height_m,
+            territory_balance=tb_result,
         )
 
     def __repr__(self) -> str:

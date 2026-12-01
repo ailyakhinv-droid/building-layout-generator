@@ -125,6 +125,43 @@ class TestMeridianAndSurroundingsHeatmap(unittest.TestCase):
         self.assertIn("delta_hours", surr_features[0]["properties"])
         self.assertIn("baseline_hours", surr_features[0]["properties"])
 
+    def test_all_variants_meridian_sections_pass_both_facades(self):
+        """Проверка: во всех 3 вариантах (включая Вариант 2) оба продольных фасада М-секций инсолируются (>= 75%)."""
+        from dashboard_prototype.generator_service import run_pipeline
+
+        for typ in ["AUTO", "U_SHAPE", "STREET_FRONT"]:
+            res = run_pipeline({
+                "site_mode": "concept",
+                "concept_width": 180,
+                "concept_depth": 260,
+                "target_floors": 18,
+                "typology": typ,
+                "max_sections": 10,
+                "urban_block_size": 100,
+                "enable_insolation": True,
+                "insol_auto_cascade": True,
+            })
+            variants = res.get("variants") or [res]
+            for v_idx, v in enumerate(variants):
+                secs = v.get("sections", [])
+                pts = v.get("insolation", {}).get("facade_points", [])
+                for sec in secs:
+                    tid = sec.get("type_id", "")
+                    if not tid.startswith("mid_m"):
+                        continue
+                    bid = sec.get("building_id")
+                    s_idx = sec.get("section_index", 1) - 1
+                    spts = [p for p in pts if p.get("building_id") == bid and p.get("section_index") == s_idx]
+                    if not spts:
+                        continue
+                    n0x, n0y = spts[0]["normal_x"], spts[0]["normal_y"]
+                    s1 = [p for p in spts if (p["normal_x"] * n0x + p["normal_y"] * n0y) > 0.7]
+                    s2 = [p for p in spts if (p["normal_x"] * n0x + p["normal_y"] * n0y) < -0.7]
+                    r1 = sum(1 for p in s1 if p["is_compliant"]) / len(s1) if s1 else 1.0
+                    r2 = sum(1 for p in s2 if p["is_compliant"]) / len(s2) if s2 else 1.0
+                    self.assertGreaterEqual(r1, 0.75, f"{typ} var_{v_idx + 1} {bid} sec {s_idx} ({tid}) side1={r1:.2f}")
+                    self.assertGreaterEqual(r2, 0.75, f"{typ} var_{v_idx + 1} {bid} sec {s_idx} ({tid}) side2={r2:.2f}")
+
 
 if __name__ == '__main__':
     unittest.main()

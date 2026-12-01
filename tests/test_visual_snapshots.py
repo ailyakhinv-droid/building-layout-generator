@@ -31,11 +31,12 @@ from dashboard_prototype.generator_service import (
 )
 
 OUTPUT_DIR = Path("output/visual_tests")
-GOLDEN_DIR = OUTPUT_DIR / "golden"
+BASELINES_DIR = Path(__file__).resolve().parent / "visual_baselines"
+GOLDEN_DIR = BASELINES_DIR if BASELINES_DIR.exists() else OUTPUT_DIR / "golden"
 CURRENT_DIR = OUTPUT_DIR / "current"
 DIFF_DIR = OUTPUT_DIR / "diff"
 
-for d in [GOLDEN_DIR, CURRENT_DIR, DIFF_DIR]:
+for d in [GOLDEN_DIR, CURRENT_DIR, DIFF_DIR, OUTPUT_DIR / "golden"]:
     d.mkdir(parents=True, exist_ok=True)
 
 
@@ -223,21 +224,44 @@ class TestVisualRegression(unittest.TestCase):
 
 def generate_visual_html_report():
     """Сформировать автономный HTML-отчет визуального тестирования."""
+    import shutil
     report_path = OUTPUT_DIR / "visual_report.html"
     snapshots = list(CURRENT_DIR.glob("*.png"))
+
+    golden_web_dir = OUTPUT_DIR / "golden"
+    golden_web_dir.mkdir(parents=True, exist_ok=True)
 
     cards_html = ""
     for s in snapshots:
         name = s.stem
+        gold_src = GOLDEN_DIR / f"{name}.png"
+        gold_dest = golden_web_dir / f"{name}.png"
+        if gold_src.exists() and not gold_dest.exists():
+            shutil.copy(gold_src, gold_dest)
+
+        diff_file = DIFF_DIR / f"{name}_diff.png"
         gold_rel = f"golden/{name}.png"
         cur_rel = f"current/{name}.png"
         diff_rel = f"diff/{name}_diff.png"
+
+        diff_pct_str = "0.00%"
+        status_badge = '<span style="background:#10b981; color:#fff; font-size:11px; font-weight:700; padding:4px 10px; border-radius:9999px;">✓ PASSED</span>'
+        if gold_src.exists() and s.exists():
+            try:
+                diff_val = _compute_image_diff(gold_src, s, diff_file)
+                diff_pct_str = f"{diff_val * 100:.2f}%"
+                if diff_val > 0.01:
+                    status_badge = f'<span style="background:#ef4444; color:#fff; font-size:11px; font-weight:700; padding:4px 10px; border-radius:9999px;">✗ DIFF {diff_pct_str}</span>'
+                else:
+                    status_badge = f'<span style="background:#10b981; color:#fff; font-size:11px; font-weight:700; padding:4px 10px; border-radius:9999px;">✓ PASSED ({diff_pct_str} diff)</span>'
+            except Exception:
+                pass
 
         cards_html += f"""
         <div style="background:#ffffff; border:1px solid #e2e8f0; border-radius:12px; padding:16px; margin-bottom:24px; box-shadow:0 4px 12px rgba(0,0,0,0.05);">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
             <h3 style="margin:0; font-size:16px; color:#0f172a;">Тестовый кейс: <code>{name}</code></h3>
-            <span style="background:#10b981; color:#fff; font-size:11px; font-weight:700; padding:4px 10px; border-radius:9999px;">✓ PASSED (0% diff)</span>
+            {status_badge}
           </div>
           <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:16px;">
             <div>

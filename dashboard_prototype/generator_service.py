@@ -49,7 +49,7 @@ from src.core.tep_calculator import calculate_tep, check_normatives
 from src.core.regional_norms import load_regional_norms, get_regional_norm
 from src.core.territory_balance import calculate_territory_balance, TerritoryBalanceResult
 from src.library.section_library import SectionLibrary
-from src.visualization.viewer_3d import build_3d_geojson_data, generate_3d_viewer_html
+from src.visualization.viewer_3d import build_3d_geojson_data, generate_3d_viewer_html as _raw_generate_3d_viewer_html
 from src.visualization.map_view import generate_leaflet_map_html
 from src.export.dxf_export import export_dxf
 from src.export.html_3d_export import export_3d_html
@@ -64,6 +64,8 @@ from src.geo.msk_converter import (
     resolve_zone_preset,
     MSK_PRESETS,
 )
+from src.core.road_graph import RoadGraph
+from src.core.road_slicer import RoadSlicer
 
 # Глобальное состояние отслеживания перебора вариантов (для индикатора UI на лету)
 _OPTIMIZATION_PROGRESS: dict[str, Any] = {
@@ -916,9 +918,6 @@ def _apply_roads_to_site(site: Any, params: dict[str, Any]) -> None:
     fillet_radius = float(params.get("road_fillet_radius", params.get("fillet_radius", 8.0)))
 
     try:
-        from src.core.road_graph import RoadGraph
-        from src.core.road_slicer import RoadSlicer
-
         # 1. Естественная нарезка на кварталы по точкам въезда (Natural Urban Network)
         if entry_points and uds_mode == "entries" and entry_road_mode in ("skeleton", "through", "split", "natural", None):
             hub = params.get("hub_point")
@@ -1069,16 +1068,18 @@ def preview_site(params: dict[str, Any]) -> dict[str, Any]:
     except Exception as e:
         leaflet_html = f"<!-- Leaflet Preview Error: {e} -->"
 
+    viewer_3d_html = ""
     try:
         viewer_3d_data = build_3d_geojson_data(site, buildings=None, tep=None)
-        viewer_3d_html = generate_3d_viewer_html(
-            site,
-            buildings=None,
-            tep=None,
-            height="640px",
-            default_basemap="light",
-            standalone=False,
-        )
+        if params.get("include_3d_html"):
+            viewer_3d_html = generate_3d_viewer_html(
+                site,
+                buildings=None,
+                tep=None,
+                height="640px",
+                default_basemap="light",
+                standalone=False,
+            )
     except Exception as e:
         viewer_3d_data = None
         viewer_3d_html = f"<!-- 3D Preview Error: {e} -->"
@@ -1192,6 +1193,8 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
 
     # 4. Конфигурация расстановки
     typology = params.get("typology", "AUTO")
+    if typology == "SECTIONAL":
+        typology = "LINEAR"
     courtyard_orientation = params.get("courtyard_orientation", "STREET")
     variable_insolation = bool(params.get("variable_insolation", True))
     cascade_floors = bool(params.get("cascade_floors", True))
@@ -1211,10 +1214,25 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
     max_far = float(config["max_far"]) if config.get("max_far") is not None else None
     fire_gap_end_to_end = float(params.get("fire_gap_end_to_end", config.get("fire_gap_end_to_end", 10.0)))
     fire_gap_parallel = float(params.get("fire_gap_parallel", config.get("fire_gap_parallel", 18.0)))
-    only_ground_parking = bool(params.get("only_ground_parking", False))
+    only_ground_parking = bool(params.get("only_ground_parking", False)) or (params.get("parking_type") in ("ground", "only_ground", "surface"))
     car_free_courtyard = bool(params.get("car_free_courtyard", True))
     allow_parking_in_zouit = bool(params.get("allow_parking_in_zouit", False))
     entry_points = params.get("entry_points") or []
+    dom_rf_preset = params.get("dom_rf_preset") or params.get("dom_rf_model")
+    if dom_rf_preset in ("none", "", "null", False, "default"):
+        dom_rf_preset = None
+
+    if max_building_height_m and max_building_height_m > 0:
+        max_f_from_h = int(max_building_height_m // floor_height)
+        target_floors = min(target_floors, max_f_from_h)
+    if dom_rf_preset:
+        from src.standards.dom_rf import get_dom_rf_model
+        dom_cfg = get_dom_rf_model(dom_rf_preset)
+        target_floors = min(target_floors, dom_cfg.accent_floors_max)
+
+    enforce_street_wall = bool(params.get("enforce_street_wall", False))
+    enforce_facade_limits = bool(params.get("enforce_facade_limits", False))
+    enforce_skyline = bool(params.get("enforce_skyline", False))
 
     placement_cfg = PlacementConfig(
         target_floors=target_floors,
@@ -1237,6 +1255,11 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
         fire_gap_end_to_end=fire_gap_end_to_end,
         fire_gap_parallel=fire_gap_parallel,
         only_ground_parking=only_ground_parking,
+        dom_rf_preset=dom_rf_preset,
+        enforce_street_wall=enforce_street_wall,
+        enforce_facade_limits=enforce_facade_limits,
+        enforce_skyline=enforce_skyline,
+        car_free_courtyard=car_free_courtyard,
     )
 
     # 5. Режимы генерации
@@ -1305,7 +1328,7 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
             sec_points_map.setdefault((p.building_id, p.section_index), []).append(p)
 
         m_modified = False
-        rechecked_buildings = []
+        rechecked_buildings = list(b_list)
 
         def _replace_sec_in_building(b_obj: Building, s_idx: int, chosen_pool: list[Any]) -> list[PlacedSection]:
             s_tgt = b_obj.sections[s_idx]
@@ -1463,34 +1486,77 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
                             m_modified = True
                             break
                         else:
-                            # ponytail: секция на меридиональном фронте ориентирована верно (восток-запад), тень от соседа!
-                            # Отыгрываем этажностью локально: ступенчато понижаем этажность секции на 2-3 этажа,
-                            # не сбрасывая 25-этажный корпус М2 до 9-этажного паспорта Ш1
-                            min_f = getattr(s.section_type, "min_floors", 10) or 10
-                            if s.floors > min_f:
-                                drop = 3 if (s.floors - min_f) >= 3 else 1
-                                new_f = max(min_f, s.floors - drop)
-                                new_secs = list(curr_b.sections)
-                                new_secs[s_i] = PlacedSection(
-                                    section_type=s.section_type,
-                                    x=s.x, y=s.y, angle=s.angle,
-                                    floors=new_f,
-                                    is_flipped=s.is_flipped,
-                                    floor_height=s.floor_height,
-                                    ground_floor_height=s.ground_floor_height,
-                                )
-                                curr_b = Building(sections=new_secs, typology=getattr(curr_b, "typology", "LINEAR"))
+                            # Секция М ориентирована меридионально, но один из продольных фасадов затенён соседом.
+                            # Определяем направление затеняющего объекта по нормали затенённого фасада.
+                            if side1_pts and ratio1 < 0.80:
+                                fnx, fny = n_long_x, n_long_y
+                            else:
+                                fnx, fny = -n_long_x, -n_long_y
+
+                            # Сначала пробуем понизить этажность затеняющих секций напротив (в т.ч. в том же П-дворе)
+                            lowered_blocker = False
+                            for ob_i, ob in enumerate(rechecked_buildings):
+                                ob_secs = list(ob.sections)
+                                ob_changed = False
+                                for os_i, os_sec in enumerate(ob_secs):
+                                    if ob_i == b_i and os_i == s_i:
+                                        continue
+                                    vx = os_sec.x - s.x
+                                    vy = os_sec.y - s.y
+                                    dist_sq = vx * vx + vy * vy
+                                    if dist_sq > 95.0 * 95.0 or dist_sq < 1.0:
+                                        continue
+                                    if (vx * fnx + vy * fny) <= 8.0:
+                                        continue
+                                    o_min_f = getattr(os_sec.section_type, "min_floors", 1) or 1
+                                    if os_sec.floors > o_min_f:
+                                        drop = 4 if (os_sec.floors - o_min_f) >= 4 else (os_sec.floors - o_min_f)
+                                        ob_secs[os_i] = PlacedSection(
+                                            section_type=os_sec.section_type,
+                                            x=os_sec.x, y=os_sec.y, angle=os_sec.angle,
+                                            floors=max(o_min_f, os_sec.floors - drop),
+                                            is_flipped=os_sec.is_flipped,
+                                            floor_height=os_sec.floor_height,
+                                            ground_floor_height=os_sec.ground_floor_height,
+                                        )
+                                        ob_changed = True
+                                        lowered_blocker = True
+                                if ob_changed:
+                                    updated_ob = Building(sections=ob_secs, typology=getattr(ob, "typology", "LINEAR"))
+                                    rechecked_buildings[ob_i] = updated_ob
+                                    if ob_i == b_i:
+                                        curr_b = updated_ob
+
+                            if lowered_blocker:
+                                m_modified = True
+                            else:
+                                # Если понижать некого (соседи на min_floors или тень от OSM) — заменяем М-секцию на Ш/универсальную
+                                w_orig = s.section_type.width
+                                valid_cands = [c for c in universal_pool if c.min_floors <= s.floors <= c.max_floors] or universal_pool
+                                if w_orig >= 38.0:
+                                    c_sh2 = [c for c in valid_cands if "sh2" in c.id]
+                                    chosen = (c_sh2 * 2)[:2] if c_sh2 else (valid_cands * 2)[:2]
+                                else:
+                                    best_single = min(valid_cands, key=lambda c: abs(c.width - w_orig))
+                                    chosen = [best_single]
+
+                                new_b_secs = _replace_sec_in_building(curr_b, s_i, chosen)
+                                curr_b = Building(sections=new_b_secs, typology=getattr(curr_b, "typology", "LINEAR"))
                                 m_modified = True
                                 break
 
-            rechecked_buildings.append(curr_b)
+            rechecked_buildings[b_i] = curr_b
 
         if m_modified:
             b_list = rechecked_buildings
             rep = insol_calc.calculate_masterplan_insolation(b_list, include_surroundings=insol_include_surr, compute_surrounding_heatmap=False)
+            # Пересобираем карту точек после первого прохода
+            sec_points_map = {}
+            for p in rep.facade_points:
+                sec_points_map.setdefault((p.building_id, p.section_index), []).append(p)
 
         has_building_deficit = False
-        for b_i in range(len(b_list)):
+        for b_i, b in enumerate(b_list):
             b_id = f"b{b_i + 1}"
             b_pts = [p for p in rep.facade_points if p.building_id == b_id]
             if b_pts:
@@ -1498,6 +1564,21 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
                 if b_ratio < 0.75:
                     has_building_deficit = True
                     break
+            for s_i, s in enumerate(b.sections):
+                if getattr(s.section_type, "is_meridian", False):
+                    pts = sec_points_map.get((b_id, s_i), [])
+                    if pts:
+                        ang_rad = math.radians(s.angle)
+                        n_lx, n_ly = -math.sin(ang_rad), math.cos(ang_rad)
+                        s1 = [p for p in pts if (p.normal_x * n_lx + p.normal_y * n_ly) > 0.4]
+                        s2 = [p for p in pts if (p.normal_x * n_lx + p.normal_y * n_ly) < -0.4]
+                        r1 = (sum(1 for p in s1 if p.is_compliant) / len(s1)) if s1 else 1.0
+                        r2 = (sum(1 for p in s2 if p.is_compliant) / len(s2)) if s2 else 1.0
+                        if (s1 and r1 < 0.75) or (s2 and r2 < 0.75):
+                            has_building_deficit = True
+                            break
+            if has_building_deficit:
+                break
 
         if (rep.compliance_rate_percent >= 80.0 and not has_building_deficit) or not insol_auto_cascade:
             return b_list, rep
@@ -1528,8 +1609,15 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
                 new_secs = []
                 for s_i, s in enumerate(b.sections):
                     min_f = getattr(s.section_type, "min_floors", 1) or 1
-                    # Секция считается затеняющей только при наличии конкретных затененных точек к северу от нее
-                    is_shading = bool(shaded_coords) and any(s.y < (sc_y - 2.0) and abs(s.x - sc_x) < 80.0 for sc_x, sc_y in shaded_coords)
+                    # Секция считается затеняющей, если она к югу или напротив затенённой секции в пределах 90 м
+                    is_shading = bool(shaded_coords) and (
+                        (b_id, s_i) not in shaded_sec_keys
+                        and any(
+                            ((s.y < (sc_y - 2.0) and abs(s.x - sc_x) < 80.0)
+                             or (math.hypot(s.x - sc_x, s.y - sc_y) < 90.0 and s.y <= sc_y + 15.0))
+                            for sc_x, sc_y in shaded_coords
+                        )
+                    )
                     if is_shading and s.floors > min_f:
                         drop = 2 if (s.floors - min_f) >= 2 else 1
                         new_f = max(min_f, s.floors - drop)
@@ -1622,40 +1710,8 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
         return curr_b
 
     def _generate_buildings_for_site(target_site: Site, p_cfg: PlacementConfig) -> list[Building]:
-        roads_res = getattr(target_site, "roads_result", None)
-        if roads_res and getattr(roads_res, "roads_polygon", None) is not None and getattr(roads_res, "sub_blocks", None) and len(roads_res.sub_blocks) >= 1:
-            all_b = []
-            accent_idx = 0
-            if len(roads_res.sub_blocks) >= 2:
-                # Находим квартал с максимальной координатой Y (северный уличный фронт)
-                accent_idx = max(
-                    range(len(roads_res.sub_blocks)),
-                    key=lambda i: roads_res.sub_blocks[i].centroid.y
-                )
-
-            for s_idx, s_poly in enumerate(roads_res.sub_blocks):
-                sub_site = Site(boundary=s_poly)
-                sub_site.buildable_area = s_poly
-                sub_site.address = target_site.address
-                sub_site.cadastral_number = target_site.cadastral_number
-                sub_engine = PlacementEngine(sub_site, library, config)
-
-                sub_cfg = p_cfg
-                # Если квартал акцентный и режим AUTO / MIXED, активируем доминанту
-                if s_idx == accent_idx and p_cfg.typology in ("AUTO", "MIXED"):
-                    import copy
-                    sub_cfg = copy.copy(p_cfg)
-                    sub_cfg.allow_towers_in_mixed = True
-                    sub_cfg.typology = "MIXED"
-
-                try:
-                    all_b.extend(sub_engine.generate(sub_cfg))
-                except Exception as ex:
-                    print(f"Ошибка размещения в под-блоке {s_idx + 1}: {ex}")
-            res = all_b
-        else:
-            eng = PlacementEngine(target_site, library, config)
-            res = eng.generate(p_cfg)
+        eng = PlacementEngine(target_site, library, config)
+        res = eng.generate(p_cfg)
         return _calibrate_for_ground_parking(target_site, res, selected_norm)
 
     if gen_mode == "fixed":
@@ -1762,6 +1818,8 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
         insolation_report=v1_insol,
         surrounding_height_overrides=surr_height_overrides,
         entry_points=entry_points,
+        dom_rf_preset=dom_rf_preset,
+        car_free_courtyard=car_free_courtyard,
     )
 
     # Вариант 2 (Максимум GFA)
@@ -1769,6 +1827,10 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
     max_f_cap = 25
     if max_building_height_m and max_building_height_m > 0:
         max_f_cap = min(max_f_cap, int(max_building_height_m // floor_height))
+    if dom_rf_preset:
+        from src.standards.dom_rf import get_dom_rf_model
+        dom_cfg = get_dom_rf_model(dom_rf_preset)
+        max_f_cap = min(max_f_cap, dom_cfg.accent_floors_max)
     v2_floors = min(max_f_cap, target_floors)
     v2_cfg = PlacementConfig(
         target_floors=v2_floors,
@@ -1778,7 +1840,7 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
         variable_insolation=True,
         cascade_floors=False,
         asymmetric_wings=asymmetric_wings,
-        min_wing_floors=max(min_wing_floors, v2_floors - 2),
+        min_wing_floors=min(v2_floors, max(min_wing_floors, v2_floors - 2)),
         floor_height=floor_height,
         max_building_height_m=max_building_height_m if max_building_height_m > 0 else None,
         allow_towers_in_mixed=True,
@@ -1791,6 +1853,11 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
         fire_gap_end_to_end=fire_gap_end_to_end,
         fire_gap_parallel=fire_gap_parallel,
         only_ground_parking=only_ground_parking,
+        dom_rf_preset=dom_rf_preset,
+        enforce_street_wall=enforce_street_wall,
+        enforce_facade_limits=enforce_facade_limits,
+        enforce_skyline=enforce_skyline,
+        car_free_courtyard=car_free_courtyard,
     )
     try:
         v2_buildings = _generate_buildings_for_site(site, v2_cfg)
@@ -1817,6 +1884,8 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
             insolation_report=v2_insol,
             surrounding_height_overrides=surr_height_overrides,
             entry_points=entry_points,
+            dom_rf_preset=dom_rf_preset,
+            car_free_courtyard=car_free_courtyard,
         )
     except Exception as e:
         import traceback
@@ -1832,6 +1901,12 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
     v3_floors = max(3, min(target_floors, target_floors - 2)) if target_floors > 5 else target_floors
     if max_building_height_m and max_building_height_m > 0:
         v3_floors = min(v3_floors, int(max_building_height_m // floor_height))
+    if dom_rf_preset:
+        from src.standards.dom_rf import get_dom_rf_model
+        dom_cfg = get_dom_rf_model(dom_rf_preset)
+        v3_floors = min(v3_floors, dom_cfg.base_floors_max)
+        v3_floors = max(v3_floors, dom_cfg.base_floors_min)
+
     v3_cfg = PlacementConfig(
         target_floors=v3_floors,
         max_sections_per_building=max(2, max_sections - 2),
@@ -1840,7 +1915,7 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
         variable_insolation=True,
         cascade_floors=True,
         asymmetric_wings=True,
-        min_wing_floors=max(6, v3_floors - 3),
+        min_wing_floors=min(v3_floors, max(dom_cfg.base_floors_min if dom_rf_preset else 3, v3_floors - 3)),
         floor_height=floor_height,
         max_building_height_m=max_building_height_m if max_building_height_m > 0 else None,
         allow_towers_in_mixed=False,
@@ -1853,6 +1928,11 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
         fire_gap_end_to_end=fire_gap_end_to_end,
         fire_gap_parallel=fire_gap_parallel,
         only_ground_parking=only_ground_parking,
+        dom_rf_preset=dom_rf_preset,
+        enforce_street_wall=enforce_street_wall,
+        enforce_facade_limits=enforce_facade_limits,
+        enforce_skyline=enforce_skyline,
+        car_free_courtyard=car_free_courtyard,
     )
     try:
         v3_buildings = _generate_buildings_for_site(site, v3_cfg)
@@ -1879,6 +1959,8 @@ def run_pipeline(params: dict[str, Any]) -> dict[str, Any]:
             insolation_report=v3_insol,
             surrounding_height_overrides=surr_height_overrides,
             entry_points=entry_points,
+            dom_rf_preset=dom_rf_preset,
+            car_free_courtyard=car_free_courtyard,
         )
     except Exception as e:
         import traceback
@@ -1930,6 +2012,8 @@ def _package_single_variant(
     insolation_report: Any | None = None,
     surrounding_height_overrides: dict[str, float] | None = None,
     entry_points: list[Any] | None = None,
+    dom_rf_preset: str | None = None,
+    car_free_courtyard: bool | None = None,
 ) -> dict[str, Any]:
     """Сформировать сериализуемый словарь данных для конкретного варианта застройки."""
     b_minx, b_miny, b_maxx, b_maxy = site.boundary.bounds
@@ -2187,6 +2271,39 @@ def _package_single_variant(
     yandex_maps_url = f"https://yandex.ru/maps/?pt={geo_lon:.6f},{geo_lat:.6f}&z=16&l=map"
     pkk_url = f"https://pkk.rosreestr.ru/#/search/{geo_lat:.6f},{geo_lon:.6f}/16"
 
+    dom_rf_audit_data = None
+    try:
+        from src.standards.dom_rf import evaluate_dom_rf_compliance
+        target_model = dom_rf_preset if dom_rf_preset else "medium_rise"
+        is_cfc = car_free_courtyard if car_free_courtyard is not None else (
+            getattr(balance.parking, "car_free_courtyard", True) if balance and balance.parking else True
+        )
+        audit_res = evaluate_dom_rf_compliance(
+            site,
+            buildings,
+            tep,
+            model_id=target_model,
+            car_free_courtyard=is_cfc,
+        )
+        dom_rf_audit_data = {
+            "model_id": audit_res.model_id,
+            "model_name": audit_res.model_name,
+            "score_percent": audit_res.overall_score_percent,
+            "quality_index_percent": audit_res.quality_index_percent,
+            "overall_score_percent": audit_res.overall_score_percent,
+            "is_compliant": audit_res.is_compliant,
+            "max_facade_length_m": audit_res.max_facade_length_m,
+            "is_facade_length_compliant": audit_res.is_facade_length_compliant,
+            "courtyard_ratio_dh": audit_res.courtyard_ratio_dh,
+            "is_courtyard_ratio_compliant": audit_res.is_courtyard_ratio_compliant,
+            "accent_share_percent": audit_res.accent_share_percent,
+            "is_accent_share_compliant": audit_res.is_accent_share_compliant,
+            "recommendations": audit_res.recommendations,
+            **audit_res.to_dict(),
+        }
+    except Exception as ex:
+        print(f"Ошибка аудита ДОМ.РФ: {ex}")
+
     return {
         "stage": 2,
         "site_locked": True,
@@ -2326,6 +2443,7 @@ def _package_single_variant(
             "playgrounds_relax": round(balance.playgrounds.relax),
             "playgrounds_utility": round(balance.playgrounds.utility + balance.playgrounds.waste),
             "green_area": round(getattr(tep, "green_area", site.area * 0.25)),
+            "dom_rf_audit": dom_rf_audit_data,
         },
         "regional_norm_details": selected_norm.to_dict() if hasattr(selected_norm, "to_dict") else None,
         "balance_shares": {k: round(v, 1) for k, v in balance.get_structure_shares().items()},
@@ -2353,6 +2471,7 @@ def _package_single_variant(
         "sections": sections_data,
         "leaflet_html": leaflet_html,
         "viewer_3d_html": viewer_3d_html,
+        "dom_rf_audit": dom_rf_audit_data,
     }
 
 
@@ -2398,7 +2517,7 @@ def compute_variants_matrix(params: dict[str, Any]) -> list[dict[str, Any]]:
         target_floors=target_floors,
         floor_height=floor_height,
         max_building_height_m=max_building_height_m if max_building_height_m > 0 else None,
-        typology=params.get("typology", "AUTO"),
+        typology="LINEAR" if params.get("typology") == "SECTIONAL" else params.get("typology", "AUTO"),
         courtyard_orientation=params.get("courtyard_orientation", "STREET"),
         cascade_floors=bool(params.get("cascade_floors", True)),
         asymmetric_wings=bool(params.get("asymmetric_wings", True)),
@@ -2436,8 +2555,27 @@ def compute_variants_matrix(params: dict[str, Any]) -> list[dict[str, Any]]:
     return matrix
 
 
-def export_file_dxf(output_path: Path) -> Path:
-    """Экспорт DXF чертежа на основе последнего расчета."""
+def export_file_dxf(output_path: Path | str | dict[str, Any] | None = None) -> Path:
+    """Экспорт DXF чертежа на основе последнего расчета или словаря варианта (var_data)."""
+    global _LAST_STATE
+    var_dict = None
+    if isinstance(output_path, dict):
+        var_dict = output_path
+        output_path = None
+
+    if var_dict is not None:
+        v_id = var_dict.get("variant_id")
+        cache_list = _LAST_STATE.get("_variants_cache") or []
+        for idx, item in enumerate(cache_list):
+            if (idx == 0 and v_id == "var_1") or (idx == 1 and v_id == "var_2") or (idx == 2 and v_id == "var_3"):
+                set_active_variant(idx)
+                break
+
+    if output_path is None:
+        output_path = Path("export_output.dxf")
+    elif isinstance(output_path, str):
+        output_path = Path(output_path)
+
     site = _LAST_STATE["site"]
     buildings = _LAST_STATE["buildings"]
     tep = _LAST_STATE["tep"]
@@ -2446,8 +2584,27 @@ def export_file_dxf(output_path: Path) -> Path:
     return export_dxf(site, buildings, tep, output_path, restore_cad_coords=True)
 
 
-def export_file_3d_html(output_path: Path) -> Path:
+def export_file_3d_html(output_path: Path | str | dict[str, Any] | None = None) -> Path:
     """Экспорт автономного 3D HTML файла."""
+    global _LAST_STATE
+    var_dict = None
+    if isinstance(output_path, dict):
+        var_dict = output_path
+        output_path = None
+
+    if var_dict is not None:
+        v_id = var_dict.get("variant_id")
+        cache_list = _LAST_STATE.get("_variants_cache") or []
+        for idx, item in enumerate(cache_list):
+            if (idx == 0 and v_id == "var_1") or (idx == 1 and v_id == "var_2") or (idx == 2 and v_id == "var_3"):
+                set_active_variant(idx)
+                break
+
+    if output_path is None:
+        output_path = Path("export_3d.html")
+    elif isinstance(output_path, str):
+        output_path = Path(output_path)
+
     site = _LAST_STATE["site"]
     buildings = _LAST_STATE["buildings"]
     tep = _LAST_STATE["tep"]
@@ -2460,8 +2617,27 @@ def export_file_3d_html(output_path: Path) -> Path:
     )
 
 
-def export_file_geojson(output_path: Path) -> Path:
-    """Экспорт GeoJSON файла."""
+def export_file_geojson(output_path: Path | str | dict[str, Any] | None = None) -> Path:
+    """Экспорт GeoJSON файла на основе последнего расчета или словаря варианта (var_data)."""
+    global _LAST_STATE
+    var_dict = None
+    if isinstance(output_path, dict):
+        var_dict = output_path
+        output_path = None
+
+    if var_dict is not None:
+        v_id = var_dict.get("variant_id")
+        cache_list = _LAST_STATE.get("_variants_cache") or []
+        for idx, item in enumerate(cache_list):
+            if (idx == 0 and v_id == "var_1") or (idx == 1 and v_id == "var_2") or (idx == 2 and v_id == "var_3"):
+                set_active_variant(idx)
+                break
+
+    if output_path is None:
+        output_path = Path("export_output.geojson")
+    elif isinstance(output_path, str):
+        output_path = Path(output_path)
+
     site = _LAST_STATE["site"]
     buildings = _LAST_STATE["buildings"]
     tep = _LAST_STATE["tep"]
@@ -2469,6 +2645,36 @@ def export_file_geojson(output_path: Path) -> Path:
         raise ValueError("Сначала выполните генерацию застройки")
     export_geojson(site, buildings, tep, output_path, as_wgs84=True)
     return output_path
+
+
+def generate_3d_viewer_html(
+    site_or_var: Any = None,
+    buildings: list[Building] | None = None,
+    tep: TEP | None = None,
+    **kwargs: Any,
+) -> str:
+    """Сгенерировать HTML-код интерактивного 3D-вьюера (поддерживает Site или var_data)."""
+    if isinstance(site_or_var, dict):
+        v_html = site_or_var.get("viewer_3d_html")
+        if v_html and not str(v_html).startswith("<!-- 3D Preview Error"):
+            return v_html
+        v_id = site_or_var.get("variant_id")
+        cache_list = _LAST_STATE.get("_variants_cache") or []
+        for idx, item in enumerate(cache_list):
+            if (idx == 0 and v_id == "var_1") or (idx == 1 and v_id == "var_2") or (idx == 2 and v_id == "var_3"):
+                return _raw_generate_3d_viewer_html(item["site"], item["buildings"], item["tep"], **kwargs)
+        site = _LAST_STATE.get("site")
+        buildings = _LAST_STATE.get("buildings")
+        tep = _LAST_STATE.get("tep")
+        if site:
+            return _raw_generate_3d_viewer_html(site, buildings, tep, **kwargs)
+        return ""
+    if site_or_var is None:
+        site = _LAST_STATE.get("site")
+        buildings = _LAST_STATE.get("buildings")
+        tep = _LAST_STATE.get("tep")
+        return _raw_generate_3d_viewer_html(site, buildings, tep, **kwargs) if site else ""
+    return _raw_generate_3d_viewer_html(site_or_var, buildings, tep, **kwargs)
 
 
 def export_file_report(output_path: Path | None = None) -> str:

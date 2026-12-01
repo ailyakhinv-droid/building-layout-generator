@@ -134,11 +134,11 @@ MSK_PRESETS: dict[str, dict[str, Any]] = {
         "city": "Екатеринбург",
         "central_meridian": 60.05,  # 60° 03' E
         "latitude_of_origin": 0.0,
-        "false_northing": -6014743.504,
+        "false_northing": -5911057.63,
         "false_easting": 1500000.0,
         "scale_factor": 1.0,
         "L0_deg": 60.05,
-        "x0": -6014743.504,
+        "x0": -5911057.63,
         "y0": 1500000.0,
         "default_lat": 56.8389,
         "default_lon": 60.6057,

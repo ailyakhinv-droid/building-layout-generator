@@ -10,13 +10,13 @@ import math
 from typing import Any
 
 import numpy as np
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, MultiPolygon, Polygon
 from shapely import minimum_rotated_rectangle
 
 from src.models.site import Site
 
 
-def compute_buildable_area(site: Site, config: dict[str, Any]) -> Polygon:
+def compute_buildable_area(site: Site, config: dict[str, Any]) -> Polygon | MultiPolygon:
     """Вычислить зону допустимой застройки.
 
     Применяет нормативные отступы от границы участка и красных линий.

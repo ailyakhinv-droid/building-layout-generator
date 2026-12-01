@@ -447,6 +447,7 @@
     verifBuildingsCount: document.getElementById('verif-buildings-count'),
     verifSectionsCount: document.getElementById('verif-sections-count'),
     valTepTypologyBadge: document.getElementById('val-tep-typology-badge'),
+    valTepDomrfBadge: document.getElementById('val-tep-domrf-badge'),
     tepGfa: document.getElementById('tep-gfa'),
     tepLiving: document.getElementById('tep-living'),
     tepComm: document.getElementById('tep-comm'),
@@ -571,6 +572,7 @@
     step3NormSummary: document.getElementById('step3-norm-summary'),
     chkStep3TowersMixed: document.getElementById('chk-step3-towers-mixed'),
     selectStep3CourtOrient: document.getElementById('select-step3-court-orient'),
+    selectStep3DomRf: document.getElementById('select-step3-dom-rf'),
     prefSectionsContainer: document.getElementById('pref-sections-container'),
     hintPrefSections: document.getElementById('hint-pref-sections'),
     sliderStep3Floors: document.getElementById('slider-step3-floors'),
@@ -1436,6 +1438,7 @@
 
     // 7. Render Custom Road Handles & Entry Points
     if (!isStep1) {
+      renderOptimisticRoads();
       renderCustomRoadHandles();
       renderEntryPointsOnSvg();
       // Если сценарий застройки был сброшен (например, изменилась нарезка УДС/въезды),
@@ -1794,7 +1797,15 @@
   // --- STEP 2: INTERACTIVE ROAD DRAWING (CANVAS CAD) ---
   if (el.btnDrawRoad) {
     el.btnDrawRoad.addEventListener('click', () => {
-      toggleDrawingMode(!state.isDrawingRoad);
+      if (state.isDrawingRoad) {
+        if (state.drawingRoadPoints && state.drawingRoadPoints.length >= 2) {
+          finishCurrentRoad();
+        } else {
+          toggleDrawingMode(false);
+        }
+      } else {
+        toggleDrawingMode(true);
+      }
     });
   }
 
@@ -2060,6 +2071,7 @@
       if (el.subviewEntryPoints) el.subviewEntryPoints.style.display = 'block';
       if (el.subviewFreeDraw) el.subviewFreeDraw.style.display = 'none';
       toggleDrawingMode(false);
+      renderOptimisticRoads();
       renderCustomRoadHandles();
       renderEntryPointsOnSvg();
     });
@@ -2072,6 +2084,7 @@
       if (el.subviewEntryPoints) el.subviewEntryPoints.style.display = 'none';
       if (el.subviewFreeDraw) el.subviewFreeDraw.style.display = 'block';
       toggleAddEntryPointMode(false);
+      renderOptimisticRoads();
       renderCustomRoadHandles();
       renderEntryPointsOnSvg();
     });
@@ -2626,6 +2639,7 @@
     }
 
     updateCustomRoadsUI();
+    renderOptimisticRoads();
     renderEntryPointsOnSvg();
     if (!skipServerCall) {
       apiPreviewSite(true);
@@ -2756,7 +2770,16 @@
     });
   }
 
+  // Throttled rubberband animation frame state
+  let roadDrawingRafId = null;
+  let latestMouseClientX = null;
+  let latestMouseClientY = null;
+
   function toggleDrawingMode(active) {
+    if (roadDrawingRafId) {
+      cancelAnimationFrame(roadDrawingRafId);
+      roadDrawingRafId = null;
+    }
     state.isDrawingRoad = active;
     state.drawingRoadPoints = [];
     if (el.svgRoadDrawingLayer) el.svgRoadDrawingLayer.innerHTML = '';
@@ -2785,7 +2808,12 @@
       if (el.drawRoadHint) {
         el.drawRoadHint.innerHTML = '⚠️ Для создания улицы необходимо отметить минимум 2 точки.';
       }
-      return;
+      return false;
+    }
+
+    if (roadDrawingRafId) {
+      cancelAnimationFrame(roadDrawingRafId);
+      roadDrawingRafId = null;
     }
 
     const pts = state.drawingRoadPoints.map(p => [round2(p.siteX), round2(p.siteY)]);
@@ -2802,17 +2830,18 @@
     el.presetBtns.forEach(b => b.classList.toggle('active', b.dataset.preset === 'custom'));
     if (el.valPresetBadge) el.valPresetBadge.textContent = 'На чертеже';
 
-    state.drawingRoadPoints = [];
-    if (el.svgRoadDrawingLayer) el.svgRoadDrawingLayer.innerHTML = '';
-    if (el.btnFinishCurrentRoad) el.btnFinishCurrentRoad.style.display = 'none';
+    // Fully exit road drawing mode: reset state, remove crosshair cursor, update button UI
+    toggleDrawingMode(false);
 
     updateCustomRoadsUI();
+    renderOptimisticRoads();
     renderCustomRoadHandles();
     apiPreviewSite(true);
 
     if (el.drawRoadHint) {
-      el.drawRoadHint.innerHTML = `<b>✓ Улица ${state.custom_roads.length} построена (${pts.length} точек)!</b> Кликните на чертеже для следующей улицы или нажмите <b>«Завершить черчение»</b>.`;
+      el.drawRoadHint.innerHTML = `<b>✓ Улица ${state.custom_roads.length} построена (${pts.length} точек)!</b> Нажмите <b>«Начертить улицу на плане»</b>, чтобы начертить ещё одну.`;
     }
+    return true;
   }
 
   if (el.btnFinishCurrentRoad) {
@@ -2858,6 +2887,9 @@
           const dIdx = parseInt(b.dataset.roadDelIdx, 10);
           state.custom_roads.splice(dIdx, 1);
           updateCustomRoadsUI();
+          renderOptimisticRoads();
+          renderOptimisticRoads();
+      renderCustomRoadHandles();
           apiPreviewSite(true);
         });
       });
@@ -2869,6 +2901,43 @@
     const dx = pts[1][0] - pts[0][0];
     const dy = pts[1][1] - pts[0][1];
     return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  // --- OPTIMISTIC ROAD RENDERING (INSTANT VISUALS IN 0ms WITHOUT WAITING FOR BACKEND) ---
+  function renderOptimisticRoads() {
+    if (!el.svgRoadCorridorLayer && !el.svgRoadBufferLayer && !el.svgRoadCenterlinesLayer) return;
+    const helpers = getCoordHelpers();
+    if (!helpers || !helpers.scale) return;
+
+    let corridorMarkup = '';
+    let bufferMarkup = '';
+    let centerlinesMarkup = '';
+
+    if (state.custom_roads && state.custom_roads.length > 0) {
+      state.custom_roads.forEach(road => {
+        const pts = road.points || [];
+        if (pts.length < 2) return;
+        const svgPts = pts.map(pt => helpers.siteToSvg(pt[0], pt[1])).map(s => `${s[0].toFixed(1)},${s[1].toFixed(1)}`).join(' ');
+        const roadW = Math.max(4.0, Number(road.width) || 8.0) * helpers.scale;
+        const roadSetback = Math.max(1.0, Number(road.setback) || 3.0) * helpers.scale;
+        const totalBufW = roadW + 2 * roadSetback;
+
+        // 1. Buffer zone (amber transparent zone)
+        bufferMarkup += `<polyline points="${svgPts}" fill="none" stroke="rgba(245, 158, 11, 0.12)" stroke-width="${totalBufW.toFixed(1)}" stroke-linecap="round" stroke-linejoin="round" />`;
+        bufferMarkup += `<polyline points="${svgPts}" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="6,4" stroke-linecap="round" stroke-linejoin="round" />`;
+
+        // 2. Road corridor (dark grey asphalt with border)
+        corridorMarkup += `<polyline points="${svgPts}" fill="none" stroke="#1e293b" stroke-width="${roadW.toFixed(1)}" stroke-linecap="round" stroke-linejoin="round" />`;
+        corridorMarkup += `<polyline points="${svgPts}" fill="none" stroke="#94a3b8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />`;
+
+        // 3. Centerline
+        centerlinesMarkup += `<polyline points="${svgPts}" fill="none" stroke="#fbbf24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8,5" />`;
+      });
+    }
+
+    if (el.svgRoadBufferLayer) el.svgRoadBufferLayer.innerHTML = bufferMarkup;
+    if (el.svgRoadCorridorLayer) el.svgRoadCorridorLayer.innerHTML = corridorMarkup;
+    if (el.svgRoadCenterlinesLayer) el.svgRoadCenterlinesLayer.innerHTML = centerlinesMarkup;
   }
 
   // --- RENDER CUSTOM ROAD HANDLES (DRAGGABLE ENDPOINTS & MIDPOINTS) ---
@@ -2995,7 +3064,8 @@
     if (state.drawingRoadPoints.length > 0) {
       const last = state.drawingRoadPoints[state.drawingRoadPoints.length - 1];
       const dist = Math.hypot(siteX - last.siteX, siteY - last.siteY);
-      if (dist < 1.0) return;
+      const svgDist = Math.hypot(svgX - last.svgX, svgY - last.svgY);
+      if (dist < 1.5 || svgDist < 10) return;
     }
 
     state.drawingRoadPoints.push({ siteX, siteY, svgX, svgY });
@@ -3052,33 +3122,74 @@
         totalM += Math.hypot(pts[i].siteX - pts[i - 1].siteX, pts[i].siteY - pts[i - 1].siteY);
       }
       markup += `
-        <text x="${curSvgX + 12}" y="${curSvgY - 10}" fill="#38bdf8" font-size="12" font-weight="700" font-family="sans-serif" filter="drop-shadow(0 1px 3px rgba(0,0,0,0.9))">${Math.round(totalM)} м</text>
+        <text x="${curSvgX + 12}" y="${curSvgY - 10}" fill="#38bdf8" font-size="12" font-weight="700" font-family="sans-serif" stroke="#090d16" stroke-width="2.5" paint-order="stroke fill">${Math.round(totalM)} м</text>
       `;
     }
 
     el.svgRoadDrawingLayer.innerHTML = markup;
   }
 
-  // Double-click on canvas finishes current street
+  function scheduleRoadDrawingRender(clientX, clientY) {
+    latestMouseClientX = clientX;
+    latestMouseClientY = clientY;
+    if (!roadDrawingRafId) {
+      roadDrawingRafId = requestAnimationFrame(() => {
+        roadDrawingRafId = null;
+        if (state.isDrawingRoad && state.drawingRoadPoints && state.drawingRoadPoints.length > 0 && el.svgCanvas) {
+          const rect = el.svgCanvas.getBoundingClientRect();
+          const mouseX = latestMouseClientX - rect.left;
+          const mouseY = latestMouseClientY - rect.top;
+          const curSvgX = (mouseX - panZoom.tx) / panZoom.scale;
+          const curSvgY = (mouseY - panZoom.ty) / panZoom.scale;
+          renderDrawingRoadLayer(curSvgX, curSvgY);
+        }
+      });
+    }
+  }
+
+  // Double-click on canvas finishes current street and fully exits drawing mode
   el.svgCanvas.addEventListener('dblclick', e => {
-    if (state.isDrawingRoad && state.drawingRoadPoints && state.drawingRoadPoints.length >= 2) {
-      e.preventDefault();
-      e.stopPropagation();
+    if (!state.isDrawingRoad) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (roadDrawingRafId) {
+      cancelAnimationFrame(roadDrawingRafId);
+      roadDrawingRafId = null;
+    }
+
+    // Deduplicate trailing point added by the click event right before dblclick
+    if (state.drawingRoadPoints && state.drawingRoadPoints.length >= 3) {
+      const last = state.drawingRoadPoints[state.drawingRoadPoints.length - 1];
+      const prev = state.drawingRoadPoints[state.drawingRoadPoints.length - 2];
+      const dist = Math.hypot(last.siteX - prev.siteX, last.siteY - prev.siteY);
+      const svgDist = Math.hypot(last.svgX - prev.svgX, last.svgY - prev.svgY);
+      if (dist < 2.5 || svgDist < 20) {
+        state.drawingRoadPoints.pop();
+      }
+    }
+
+    if (state.drawingRoadPoints && state.drawingRoadPoints.length >= 2) {
       finishCurrentRoad();
+    } else {
+      toggleDrawingMode(false);
+    }
+  });
+
+  el.svgCanvas.addEventListener('mouseleave', () => {
+    if (state.isDrawingRoad && state.drawingRoadPoints && state.drawingRoadPoints.length > 0) {
+      if (roadDrawingRafId) {
+        cancelAnimationFrame(roadDrawingRafId);
+        roadDrawingRafId = null;
+      }
+      renderDrawingRoadLayer();
     }
   });
 
   el.svgCanvas.addEventListener('mousemove', e => {
-    // 1. Drawing rubberband line
+    // 1. Drawing rubberband line (throttled via requestAnimationFrame)
     if (state.isDrawingRoad && state.drawingRoadPoints && state.drawingRoadPoints.length > 0) {
-      const rect = el.svgCanvas.getBoundingClientRect();
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
-
-      const curSvgX = (mouseX - panZoom.tx) / panZoom.scale;
-      const curSvgY = (mouseY - panZoom.ty) / panZoom.scale;
-
-      renderDrawingRoadLayer(curSvgX, curSvgY);
+      scheduleRoadDrawingRender(e.clientX, e.clientY);
     }
 
     // 0. Dragging road hub / corner
@@ -3153,6 +3264,7 @@
         road.points = pts.map(p => [round2(p[0] + dX), round2(p[1] + dY)]);
       }
 
+      renderOptimisticRoads();
       renderCustomRoadHandles();
     }
   });
@@ -3179,22 +3291,20 @@
   window.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       if (state.isDrawingRoad) {
-        if (state.drawingRoadPoints && state.drawingRoadPoints.length > 0) {
-          state.drawingRoadPoints = [];
-          if (el.svgRoadDrawingLayer) el.svgRoadDrawingLayer.innerHTML = '';
-          if (el.btnFinishCurrentRoad) el.btnFinishCurrentRoad.style.display = 'none';
-          if (el.drawRoadHint) {
-            el.drawRoadHint.innerHTML = 'Построение улицы отменено. Кликните для начала новой улицы или Esc для выхода.';
-          }
-        } else {
-          toggleDrawingMode(false);
+        toggleDrawingMode(false);
+        if (el.drawRoadHint) {
+          el.drawRoadHint.innerHTML = 'Построение улицы отменено. Кликните <b>«Начертить улицу»</b> для начала новой улицы.';
         }
       }
       if (state.isAddingEntryPoint) toggleAddEntryPointMode(false);
     } else if (e.key === 'Enter') {
-      if (state.isDrawingRoad && state.drawingRoadPoints && state.drawingRoadPoints.length >= 2) {
+      if (state.isDrawingRoad) {
         e.preventDefault();
-        finishCurrentRoad();
+        if (state.drawingRoadPoints && state.drawingRoadPoints.length >= 2) {
+          finishCurrentRoad();
+        } else {
+          toggleDrawingMode(false);
+        }
       }
     }
   });
@@ -4621,7 +4731,8 @@
         AUTO: 'Квартальная (AUTO)',
         U_SHAPE: 'П-образные дворы',
         TOWER: 'Башни (Towers)',
-        SECTIONAL: 'Секционная'
+        SECTIONAL: 'Секционная',
+        STREET_FRONT: 'Вдоль дорог (Street Front)'
       };
       if (el.valTypologyTag) el.valTypologyTag.textContent = names[typ] || typ;
       if (typ === 'TOWER') {
@@ -4753,6 +4864,12 @@
   if (el.selectStep3CourtOrient) {
     el.selectStep3CourtOrient.addEventListener('change', () => {
       state.courtyard_orientation = el.selectStep3CourtOrient.value;
+      triggerStep3LiveUpdate(100);
+    });
+  }
+  if (el.selectStep3DomRf) {
+    el.selectStep3DomRf.addEventListener('change', () => {
+      state.dom_rf_preset = el.selectStep3DomRf.value || null;
       triggerStep3LiveUpdate(100);
     });
   }
@@ -5056,6 +5173,7 @@
       car_free_courtyard: state.car_free_courtyard !== false,
       only_ground_parking: !!state.only_ground_parking,
       typology: state.typology === 'SECTIONAL' ? 'LINEAR' : (state.typology || 'AUTO'),
+      dom_rf_preset: state.dom_rf_preset || (el.selectStep3DomRf ? el.selectStep3DomRf.value : null) || null,
       courtyard_orientation: state.courtyard_orientation || 'STREET',
       preferred_section_ids: (state.preferred_section_ids && state.preferred_section_ids.length)
         ? state.preferred_section_ids.slice()
@@ -5776,8 +5894,21 @@
     if (el.valBuildingsCountBadge) el.valBuildingsCountBadge.textContent = `${bCount} корпусов`;
 
     // 2. Typology Badge
-    const typNames = { SECTIONAL: 'Секционная', TOWERS: 'Башенная', PERIMETER: 'Периметральная', MIXED: 'Смешанная' };
+    const typNames = { SECTIONAL: 'Секционная', TOWERS: 'Башенная', PERIMETER: 'Периметральная', MIXED: 'Смешанная', STREET_FRONT: 'Вдоль дорог' };
     if (el.valTepTypologyBadge) el.valTepTypologyBadge.textContent = typNames[data.typology] || data.typology || 'Секционная';
+    if (el.valTepDomrfBadge) {
+      if (data.dom_rf_audit) {
+        el.valTepDomrfBadge.style.display = 'inline-block';
+        const ok = data.dom_rf_audit.is_compliant;
+        el.valTepDomrfBadge.style.background = ok ? 'rgba(34,197,94,0.15)' : 'rgba(234,179,8,0.15)';
+        el.valTepDomrfBadge.style.color = ok ? '#22c55e' : '#eab308';
+        el.valTepDomrfBadge.style.borderColor = ok ? 'rgba(34,197,94,0.4)' : 'rgba(234,179,8,0.4)';
+        el.valTepDomrfBadge.textContent = ok ? 'ДОМ.РФ 100%' : 'ДОМ.РФ КРТ';
+        el.valTepDomrfBadge.title = `Индекс качества ДОМ.РФ: ${ok ? 'Полное соответствие' : 'Требует внимания'}`;
+      } else {
+        el.valTepDomrfBadge.style.display = 'none';
+      }
+    }
 
     // 3. TEP Passport Table
     const tep = data.tep || {};

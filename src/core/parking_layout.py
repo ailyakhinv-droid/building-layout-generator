@@ -369,6 +369,13 @@ def generate_parking_layout(
                                     )
                                 )
 
+    # Исключение любых взаимных наложений машиномест (площадь пересечения > 0.05 м²)
+    clean_slots: list[ParkingSlot] = []
+    for s in placed_slots:
+        if not any(s.polygon.intersection(cs.polygon).area > 0.05 for cs in clean_slots):
+            clean_slots.append(s)
+    placed_slots = clean_slots
+
     # Объединенный полигон асфальтового покрытия стоянок
     bays_poly = unary_union([s.polygon.buffer(0.05) for s in placed_slots]) if placed_slots else None
     total_area = sum(s.polygon.area for s in placed_slots)

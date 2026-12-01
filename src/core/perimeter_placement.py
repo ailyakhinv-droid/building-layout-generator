@@ -19,6 +19,7 @@ from src.library.section_library import SectionLibrary
 from src.models.building import Building, PlacedSection
 from src.models.section import SectionType
 from src.models.site import Site
+from src.placement.config import PlacementConfig
 
 
 class PerimeterPlacementEngine:
@@ -767,7 +768,8 @@ class PerimeterPlacementEngine:
             return getattr(config, key, default)
 
         target_size = _get_val("urban_block_size", 100.0) or 100.0
-        road_width = _get_val("internal_road_width", 16.0) or 16.0
+        fire_p = _get_val("fire_gap_parallel", 18.0) or 18.0
+        road_width = max(float(_get_val("internal_road_width", 18.0) or 18.0), float(fire_p), 18.0)
         cascade = _get_val("cascade_floors", True)
         min_wing_fl = _get_val("min_wing_floors", 8) or 8
         court_orient = _get_val("courtyard_orientation", "SOUTH") or "SOUTH"
@@ -849,11 +851,18 @@ class PerimeterPlacementEngine:
                     if cur_gfa + bldg.total_gfa > allowed_gfa * 1.005:
                         continue
 
+                cand_target = None
                 if buildable_area.buffer(0.5).contains(bldg.footprint):
-                    all_buildings.append(bldg)
+                    cand_target = bldg
                 else:
                     inter = buildable_area.intersection(bldg.footprint)
                     if inter.area / bldg.footprint.area > 0.95:
-                        all_buildings.append(bldg)
+                        cand_target = bldg
+
+                if cand_target is not None:
+                    from src.placement.constraints import check_placement_constraints
+                    p_cfg = config if isinstance(config, PlacementConfig) else None
+                    if check_placement_constraints(cand_target, all_buildings, p_cfg, site_area=site_area):
+                        all_buildings.append(cand_target)
 
         return all_buildings

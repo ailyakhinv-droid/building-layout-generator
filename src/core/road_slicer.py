@@ -186,6 +186,27 @@ class RoadSlicer:
             lines.append(LineString([(minx - pad, cy), (maxx + pad, cy)]))
             lines.append(LineString([(cx, miny - pad), (cx, maxy + pad)]))
 
+        elif preset in ("central_ring", "ring", "ring_loop"):
+            rx1 = minx + width * 0.28
+            rx2 = minx + width * 0.72
+            ry1 = miny + height * 0.28
+            ry2 = miny + height * 0.72
+            lines.append(LineString([(rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2), (rx1, ry1)]))
+            lines.append(LineString([(minx - pad, cy), (rx1, cy)]))
+            lines.append(LineString([(rx2, cy), (maxx + pad, cy)]))
+            lines.append(LineString([(cx, miny - pad), (cx, ry1)]))
+            lines.append(LineString([(cx, ry2), (cx, maxy + pad)]))
+
+        elif preset in ("perimeter_grid", "grid_perimeter", "grid_3x2"):
+            if width >= height:
+                lines.append(LineString([(minx + width * 0.35, miny - pad), (minx + width * 0.35, maxy + pad)]))
+                lines.append(LineString([(minx + width * 0.65, miny - pad), (minx + width * 0.65, maxy + pad)]))
+                lines.append(LineString([(minx - pad, cy), (maxx + pad, cy)]))
+            else:
+                lines.append(LineString([(minx - pad, miny + height * 0.35), (maxx + pad, miny + height * 0.35)]))
+                lines.append(LineString([(minx - pad, miny + height * 0.65), (maxx + pad, miny + height * 0.65)]))
+                lines.append(LineString([(cx, miny - pad), (cx, maxy + pad)]))
+
         return lines
 
     @classmethod
@@ -193,7 +214,7 @@ class RoadSlicer:
         cls, line: LineString, site_boundary: Polygon
     ) -> LineString:
         """Продлить линию дороги в обе стороны за пределы участка для чистого сквозного разреза."""
-        if not site_boundary or site_boundary.is_empty or len(line.coords) < 2:
+        if not site_boundary or site_boundary.is_empty or len(line.coords) < 2 or getattr(line, "is_ring", False) or line.coords[0] == line.coords[-1]:
             return line
 
         minx, miny, maxx, maxy = site_boundary.bounds
@@ -290,7 +311,7 @@ class RoadSlicer:
         """
         is_custom = bool(road_lines)
         if extend_to_boundary is None:
-            should_extend = False if is_custom else True
+            should_extend = False if (is_custom or preset in ("central_ring", "ring", "ring_loop")) else True
         else:
             should_extend = extend_to_boundary
         if not buildable_area or buildable_area.is_empty:

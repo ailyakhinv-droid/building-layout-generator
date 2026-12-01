@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import math
+import logging
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,17 +33,32 @@ from src.geo.msk_converter import (
 )
 from src.models.site import Site
 
-# Подавляем предупреждения о самоподписанных SSL-сертификатах Минцифры РФ
+# Подавляем предупреждения о самоподписанных SSL-сертификатах Минцифры РФ и ResourceWarning
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+warnings.filterwarnings("ignore", category=ResourceWarning)
 
 try:
     from rosreestr2coord.parser import Area
     _ROSREESTR_AVAILABLE = True
+    # Предотвращаем перехват root-логгера библиотекой rosreestr2coord и засорение диска файлом debug.log
+    for h in list(logging.getLogger().handlers):
+        if isinstance(h, logging.FileHandler) and "debug.log" in getattr(h, "baseFilename", ""):
+            h.close()
+            logging.getLogger().removeHandler(h)
+    r_logger = logging.getLogger("rosreestr2coord")
+    r_logger.setLevel(logging.WARNING)
+    r_logger.propagate = False
+    if not r_logger.handlers:
+        r_logger.addHandler(logging.NullHandler())
 except ImportError:
     _ROSREESTR_AVAILABLE = False
 
 CADASTRE_CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cadastre_cache"
 CADASTRE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+# In-memory caches for zero-latency preview & negative lookup (avoids 5s Rosreestr timeout loops)
+_PKK_NEGATIVE_CACHE: set[str] = set()
+_PARCEL_CACHE: dict[tuple[Any, ...], CadastralParcelInfo] = {}
 
 
 @dataclass
@@ -861,6 +878,9 @@ def fetch_pkk_parcel_data(cadastral_number: str, timeout: int = 5) -> dict[str, 
     if not validate_cadastral_number(norm_num):
         return None
 
+    if norm_num in _PKK_NEGATIVE_CACHE:
+        return None
+
     safe_key = norm_num.replace(":", "_")
     cache_file = CADASTRE_CACHE_DIR / f"{safe_key}.json"
 
@@ -870,6 +890,9 @@ def fetch_pkk_parcel_data(cadastral_number: str, timeout: int = 5) -> dict[str, 
                 cached_data = json.load(f)
             if cached_data and "coordinates_wgs84" in cached_data:
                 return cached_data
+            if cached_data and cached_data.get("failed"):
+                _PKK_NEGATIVE_CACHE.add(norm_num)
+                return None
         except Exception:
             pass
 
@@ -877,12 +900,14 @@ def fetch_pkk_parcel_data(cadastral_number: str, timeout: int = 5) -> dict[str, 
         area = Area(norm_num, with_log=False)
         geojson_str = area.to_geojson_poly()
         if not geojson_str:
+            _PKK_NEGATIVE_CACHE.add(norm_num)
             return None
 
         data = json.loads(geojson_str)
         geom = data.get("geometry") or {}
         coords = geom.get("coordinates", [])
         if not coords:
+            _PKK_NEGATIVE_CACHE.add(norm_num)
             return None
 
         gtype = geom.get("type", "Polygon")
@@ -891,9 +916,11 @@ def fetch_pkk_parcel_data(cadastral_number: str, timeout: int = 5) -> dict[str, 
         elif gtype == "MultiPolygon":
             poly_coords = coords[0][0]
         else:
+            _PKK_NEGATIVE_CACHE.add(norm_num)
             return None
 
         if len(poly_coords) < 3:
+            _PKK_NEGATIVE_CACHE.add(norm_num)
             return None
 
         # Координаты в WGS-84 (lon, lat)
@@ -921,6 +948,7 @@ def fetch_pkk_parcel_data(cadastral_number: str, timeout: int = 5) -> dict[str, 
 
         return result
     except Exception:
+        _PKK_NEGATIVE_CACHE.add(norm_num)
         return None
 
 
@@ -1200,6 +1228,13 @@ def get_cadastral_parcel(
     norm_num = re.sub(r"[\s\-_\.]+", ":", clean_num)
     import shapely.affinity
 
+    # Fast in-memory cache check for instant preview updates
+    cache_key = None
+    if not custom_wgs84_coords:
+        cache_key = (norm_num, custom_area_sqm, override_lat, override_lon, add_red_line, rotation_deg)
+        if cache_key in _PARCEL_CACHE:
+            return _PARCEL_CACHE[cache_key]
+
     # 1. Если номер совпадает с готовым пресетом
     target_preset = clean_num if clean_num in PRESET_PARCELS else (norm_num if norm_num in PRESET_PARCELS else None)
     if target_preset:
@@ -1222,7 +1257,7 @@ def get_cadastral_parcel(
         c_lat = override_lat if override_lat is not None else data["center_lat"]
         c_lon = override_lon if override_lon is not None else data["center_lon"]
 
-        return CadastralParcelInfo(
+        res = CadastralParcelInfo(
             cadastral_number=clean_num,
             region_code=data["region_code"],
             region_name=data["region_name"],
@@ -1236,6 +1271,9 @@ def get_cadastral_parcel(
             red_lines_metric=rls,
             source="preset",
         )
+        if cache_key:
+            _PARCEL_CACHE[cache_key] = res
+        return res
 
     # 2. Если передан номер участка без ручных координат — пробуем получить официальные границы из ПКК / НСПД
     comps = parse_cadastral_components(clean_num)
@@ -1285,7 +1323,7 @@ def get_cadastral_parcel(
         source_label = "pkk_rosreestr" if pkk_source else "custom_coords"
         addr_label = dist_name if pkk_source else f"{reg_name}, {dist_name}, выписка ЕГРН"
 
-        return CadastralParcelInfo(
+        res = CadastralParcelInfo(
             cadastral_number=comps["formatted"] if comps else clean_num,
             region_code=comps["region_code"] if comps else "77",
             region_name=reg_name,
@@ -1299,6 +1337,9 @@ def get_cadastral_parcel(
             red_lines_metric=[],
             source=source_label,
         )
+        if cache_key:
+            _PARCEL_CACHE[cache_key] = res
+        return res
 
     # 4. Резервный синтез участка в реальных координатах указанного региона и округа
     target_area = custom_area_sqm or 32000.0
@@ -1332,7 +1373,7 @@ def get_cadastral_parcel(
     if comps:
         addr += f", кв-л {comps['block_code']}, уч. {comps['parcel_code']}"
 
-    return CadastralParcelInfo(
+    res = CadastralParcelInfo(
         cadastral_number=comps["formatted"] if comps else clean_num,
         region_code=reg_code,
         region_name=reg_name,
@@ -1346,6 +1387,9 @@ def get_cadastral_parcel(
         red_lines_metric=rls,
         source="district_geocoded",
     )
+    if cache_key:
+        _PARCEL_CACHE[cache_key] = res
+    return res
 
 
 def create_site_from_cadastre(parcel: CadastralParcelInfo, rotation_deg: float = 0.0) -> Site:

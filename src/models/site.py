@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, MultiPolygon, Polygon
 from shapely.ops import unary_union
 
 
@@ -34,7 +34,7 @@ class Site:
     address: str | None = None
     georef_source: str = ""
     rotation_deg: float = 0.0
-    buildable_area: Polygon | None = field(default=None, init=False)
+    buildable_area: Polygon | MultiPolygon | None = field(default=None, init=False)
 
     @property
     def area(self) -> float:
@@ -63,6 +63,8 @@ class Site:
                 shapely.affinity.rotate(zp, -angle_deg, origin=c)
                 for zp in self.zouit_polygons
             ]
+        if getattr(self, "buildable_area", None):
+            self.buildable_area = shapely.affinity.rotate(self.buildable_area, -angle_deg, origin=c)
         new_rot = (self.rotation_deg + angle_deg) % 360.0
         while new_rot > 180.0:
             new_rot -= 360.0
@@ -95,20 +97,22 @@ class Site:
         self,
         boundary_setback: float = 6.0,
         red_line_setback: float = 5.0,
-    ) -> Polygon:
+    ) -> Polygon | MultiPolygon:
         """Вычислить зону допустимой застройки.
 
         Алгоритм:
         1. Эрозия (отрицательный буфер) границы участка на величину boundary_setback.
         2. Для каждой красной линии создаётся буферная зона шириной red_line_setback,
            которая вычитается из допустимой зоны.
+        3. Вычитаются полигоны ограничений и охранных зон ЗОУИТ.
+        4. Если зона разделена на несколько кластеров, сохраняются все валидные части (MultiPolygon).
 
         Args:
             boundary_setback: Отступ от границы участка в метрах.
             red_line_setback: Отступ от красной линии в метрах.
 
         Returns:
-            Полигон зоны допустимой застройки.
+            Полигон или мультиполигон зоны допустимой застройки.
 
         Raises:
             ValueError: Если после применения отступов зона застройки пуста.
@@ -144,9 +148,18 @@ class Site:
                 "зона застройки оказалась пустой."
             )
 
-        # Если результат — MultiPolygon, берём наибольший полигон
+        # Сохраняем MultiPolygon для участков, разделенных ЗОУИТ, дорогами или красными линиями
         if buildable.geom_type == "MultiPolygon":
-            buildable = max(buildable.geoms, key=lambda g: g.area)
+            valid_geoms = [g for g in buildable.geoms if not g.is_empty and g.area > 1.0]
+            if not valid_geoms:
+                raise ValueError(
+                    "После применения отступов и зон ЗОУИТ "
+                    "зона застройки оказалась пустой."
+                )
+            if len(valid_geoms) == 1:
+                buildable = valid_geoms[0]
+            else:
+                buildable = MultiPolygon(valid_geoms)
 
         self.buildable_area = buildable
         return buildable

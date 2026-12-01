@@ -1,4 +1,6 @@
 import unittest
+import warnings
+warnings.filterwarnings("ignore", category=ResourceWarning)
 from shapely.geometry import Polygon
 
 from src.core.cadastre import (
